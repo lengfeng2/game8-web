@@ -257,7 +257,7 @@ export class GameEngine {
     const distance = Math.sqrt(dx * dx + dy * dy)
     
     const power = Math.min(100, (distance / 120) * 100)
-    let angle = Math.atan2(dy, dx) * (180 / Math.PI)
+    let angle = Math.atan2(-dy, dx) * (180 / Math.PI)
     angle = Math.max(-85, Math.min(85, angle))
     
     this.gameStore.updateAiming(power, angle)

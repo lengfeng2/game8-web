@@ -86,12 +86,6 @@ onUnmounted(() => {
     gameEngine = null
   }
 })
-
-watch(() => gameStore.arrowsRemaining, (newVal, oldVal) => {
-  if (newVal < oldVal && gameEngine) {
-    gameEngine.onArrowUsed()
-  }
-})
 </script>
 
 <style scoped>
