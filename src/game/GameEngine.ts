@@ -1,145 +1,208 @@
 import * as PIXI from 'pixi.js'
-import type { Point, Arrow, HitResult, Wind } from '../types'
+import type { Point, Arrow, HitResult } from '../types'
 import type { useGameStore } from '../stores/gameStore'
 
-const GRAVITY = 0.15
-const MAX_POWER = 20
-const ARROW_SPEED_MULTIPLIER = 0.15
+const GRAVITY = 0.25
+const MAX_POWER = 25
+const ARROW_SPEED_MULTIPLIER = 0.2
 
 type GameStore = ReturnType<typeof useGameStore>
 
 export class GameEngine {
   private app: PIXI.Application
-  private container: PIXI.Container
-  private bow: PIXI.Container
-  private target: PIXI.Container
+  private stage: PIXI.Container
+  private bow: PIXI.Graphics | null = null
+  private target: PIXI.Container | null = null
   private arrows: PIXI.Container
   private aimLine: PIXI.Graphics
+  private bg: PIXI.Graphics
   
   private isDragging: boolean = false
   private dragStart: Point = { x: 0, y: 0 }
-  private dragCurrent: Point = { x: 0, y: 0 }
-  private bowPosition: Point = { x: 0, y: 0 }
-  private targetPosition: Point = { x: 0, y: 0 }
+  private bowX: number = 0
+  private bowY: number = 0
+  private targetX: number = 0
+  private targetY: number = 0
   
   private activeArrows: Arrow[] = []
-  private arrowIdCounter: number = 0
+  private arrowId: number = 0
   private canShoot: boolean = true
   
   private gameStore: GameStore
-  private onScoreCallback: (score: number) => void
-  private onArrowUsedCallback: () => void
+  private onScore: (score: number) => void
+  private onWindChange: () => void
   
-  private targetRadius: number = 120
+  private canvas: HTMLCanvasElement
+  private w: number = 0
+  private h: number = 0
+  private ready: boolean = false
+  
+  private targetRadius: number = 100
   private rings: { score: number; radius: number; color: number }[] = [
-    { score: 10, radius: 20, color: 0xf39c12 },
-    { score: 9, radius: 40, color: 0xe74c3c },
-    { score: 8, radius: 60, color: 0x9b59b6 },
-    { score: 7, radius: 80, color: 0x3498db },
-    { score: 6, radius: 100, color: 0x1abc9c },
-    { score: 5, radius: 120, color: 0x2ecc71 },
+    { score: 10, radius: 15, color: 0xf39c12 },
+    { score: 9, radius: 30, color: 0xe74c3c },
+    { score: 8, radius: 45, color: 0x9b59b6 },
+    { score: 7, radius: 60, color: 0x3498db },
+    { score: 6, radius: 80, color: 0x1abc9c },
+    { score: 5, radius: 100, color: 0x2ecc71 },
   ]
   
+  private boundHandleDown: (e: MouseEvent) => void
+  private boundHandleMove: (e: MouseEvent) => void
+  private boundHandleUp: (e: MouseEvent) => void
+  private boundHandleResize: () => void
+  
   constructor(
-    canvas: HTMLCanvasElement,
-    gameStore: GameStore,
-    onScoreCallback: (score: number) => void,
-    onArrowUsedCallback: () => void
+    canvasEl: HTMLCanvasElement,
+    store: GameStore,
+    scoreCallback: (score: number) => void,
+    windCallback: () => void
   ) {
-    this.gameStore = gameStore
-    this.onScoreCallback = onScoreCallback
-    this.onArrowUsedCallback = onArrowUsedCallback
+    this.canvas = canvasEl
+    this.gameStore = store
+    this.onScore = scoreCallback
+    this.onWindChange = windCallback
+    
+    this.boundHandleDown = this.handleDown.bind(this)
+    this.boundHandleMove = this.handleMove.bind(this)
+    this.boundHandleUp = this.handleUp.bind(this)
+    this.boundHandleResize = this.handleResize.bind(this)
+    
+    const parent = this.canvas.parentElement
+    this.w = parent ? parent.clientWidth : window.innerWidth
+    this.h = parent ? parent.clientHeight : window.innerHeight
     
     this.app = new PIXI.Application({
-      canvas,
-      backgroundColor: 0x87CEEB,
-      resizeTo: canvas.parentElement || window,
+      width: this.w,
+      height: this.h,
+      view: this.canvas,
+      background: 0x87CEEB,
       antialias: true,
     })
     
-    this.container = new PIXI.Container()
-    this.app.stage.addChild(this.container)
+    this.stage = this.app.stage
     
-    this.bow = new PIXI.Container()
-    this.target = new PIXI.Container()
+    this.bg = new PIXI.Graphics()
     this.arrows = new PIXI.Container()
     this.aimLine = new PIXI.Graphics()
     
-    this.container.addChild(this.aimLine)
-    this.container.addChild(this.arrows)
-    this.container.addChild(this.bow)
-    this.container.addChild(this.target)
-    
-    this.setupEventListeners()
     this.createBackground()
     this.createBow()
     this.createTarget()
+    
+    this.stage.addChild(this.aimLine)
+    this.stage.addChild(this.arrows)
+    
+    this.setupEvents()
+    this.ready = true
+    
+    this.app.ticker.add(this.gameLoop.bind(this))
   }
   
-  private setupEventListeners(): void {
-    const canvas = this.app.view as HTMLCanvasElement
+  private setupEvents(): void {
+    this.canvas.addEventListener('mousedown', this.boundHandleDown)
+    window.addEventListener('mousemove', this.boundHandleMove)
+    window.addEventListener('mouseup', this.boundHandleUp)
     
-    canvas.addEventListener('mousedown', this.onPointerDown.bind(this))
-    canvas.addEventListener('mousemove', this.onPointerMove.bind(this))
-    canvas.addEventListener('mouseup', this.onPointerUp.bind(this))
-    canvas.addEventListener('mouseleave', this.onPointerUp.bind(this))
+    this.canvas.addEventListener('touchstart', (e) => {
+      e.preventDefault()
+      const t = e.touches[0]
+      this.boundHandleDown({ clientX: t.clientX, clientY: t.clientY } as MouseEvent)
+    }, { passive: false })
     
-    canvas.addEventListener('touchstart', (e) => {
+    window.addEventListener('touchmove', (e) => {
+      if (this.isDragging) {
+        e.preventDefault()
+        if (e.touches.length > 0) {
+          const t = e.touches[0]
+          this.boundHandleMove({ clientX: t.clientX, clientY: t.clientY } as MouseEvent)
+        }
+      }
+    }, { passive: false })
+    
+    window.addEventListener('touchend', (e) => {
       e.preventDefault()
-      const touch = e.touches[0]
-      this.onPointerDown({ clientX: touch.clientX, clientY: touch.clientY } as MouseEvent)
-    })
-    canvas.addEventListener('touchmove', (e) => {
-      e.preventDefault()
-      const touch = e.touches[0]
-      this.onPointerMove({ clientX: touch.clientX, clientY: touch.clientY } as MouseEvent)
-    })
-    canvas.addEventListener('touchend', (e) => {
-      e.preventDefault()
-      this.onPointerUp(e as unknown as MouseEvent)
+      this.boundHandleUp({} as MouseEvent)
     })
     
-    window.addEventListener('resize', this.onResize.bind(this))
+    window.addEventListener('resize', this.boundHandleResize)
   }
   
-  private onResize(): void {
-    this.app.renderer.resize(this.app.view.width, this.app.view.height)
-    this.updatePositions()
+  private removeEvents(): void {
+    this.canvas.removeEventListener('mousedown', this.boundHandleDown)
+    window.removeEventListener('mousemove', this.boundHandleMove)
+    window.removeEventListener('mouseup', this.boundHandleUp)
+    window.removeEventListener('resize', this.boundHandleResize)
+  }
+  
+  private handleResize(): void {
+    const parent = this.canvas.parentElement
+    this.w = parent ? parent.clientWidth : window.innerWidth
+    this.h = parent ? parent.clientHeight : window.innerHeight
+    
+    this.app.renderer.resize(this.w, this.h)
+    
+    this.stage.removeChildren()
+    this.createBackground()
+    this.createBow()
+    this.createTarget()
+    this.aimLine.clear()
+    this.arrows.removeChildren()
+    this.stage.addChild(this.aimLine)
+    this.stage.addChild(this.arrows)
   }
   
   private createBackground(): void {
-    const ground = new PIXI.Graphics()
-    ground.beginFill(0x7BC043)
-    ground.drawRect(0, this.app.screen.height * 0.7, this.app.screen.width, this.app.screen.height * 0.3)
-    ground.endFill()
-    this.container.addChildAt(ground, 0)
+    this.bg.clear()
     
-    const skyGradient = new PIXI.Graphics()
-    skyGradient.beginFill(0x87CEEB)
-    skyGradient.drawRect(0, 0, this.app.screen.width, this.app.screen.height * 0.7)
-    skyGradient.endFill()
-    this.container.addChildAt(skyGradient, 0)
+    for (let y = 0; y < this.h * 0.7; y += 3) {
+      const ratio = y / (this.h * 0.7)
+      const r = Math.round(135 + (152 - 135) * ratio)
+      const g = Math.round(206 + (216 - 206) * ratio)
+      const b = Math.round(235 + (200 - 235) * ratio)
+      const color = (r << 16) | (g << 8) | b
+      this.bg.beginFill(color)
+      this.bg.drawRect(0, y, this.w, 3)
+      this.bg.endFill()
+    }
     
-    this.updatePositions()
+    this.bg.beginFill(0x7BC043)
+    this.bg.drawRect(0, this.h * 0.7, this.w, this.h * 0.3)
+    this.bg.endFill()
+    
+    this.stage.addChildAt(this.bg, 0)
+    
+    this.bowX = this.w * 0.15
+    this.bowY = this.h * 0.6
+    this.targetX = this.w * 0.8
+    this.targetY = this.h * 0.45
   }
   
   private createBow(): void {
-    const bowGfx = new PIXI.Graphics()
+    if (this.bow) {
+      this.stage.removeChild(this.bow)
+    }
     
-    bowGfx.lineStyle(4, 0x8B4513)
-    bowGfx.arc(0, 0, 40, -Math.PI / 2, Math.PI / 2)
-    bowGfx.endFill()
+    this.bow = new PIXI.Graphics()
     
-    bowGfx.lineStyle(2, 0x4A4A4A)
-    bowGfx.moveTo(0, -40)
-    bowGfx.lineTo(0, 40)
+    this.bow.lineStyle(4, 0x8B4513)
+    this.bow.arc(0, 0, 35, -Math.PI / 2, Math.PI / 2)
     
-    this.bow.addChild(bowGfx)
-    this.bow.position.set(this.app.screen.width * 0.15, this.app.screen.height * 0.6)
-    this.bowPosition = { x: this.bow.x, y: this.bow.y }
+    this.bow.lineStyle(2, 0x4A4A4A)
+    this.bow.moveTo(0, -35)
+    this.bow.lineTo(0, 35)
+    
+    this.bow.position.set(this.bowX, this.bowY)
+    this.stage.addChild(this.bow)
   }
   
   private createTarget(): void {
+    if (this.target) {
+      this.stage.removeChild(this.target)
+    }
+    
+    this.target = new PIXI.Container()
+    
     const targetGfx = new PIXI.Graphics()
     
     for (let i = this.rings.length - 1; i >= 0; i--) {
@@ -154,71 +217,61 @@ export class GameEngine {
     
     const stand = new PIXI.Graphics()
     stand.beginFill(0x8B4513)
-    stand.drawRect(-5, 0, 10, 150)
+    stand.drawRect(-5, 0, 10, 120)
     stand.endFill()
     stand.position.set(0, this.targetRadius)
     
     this.target.addChild(stand)
     this.target.addChild(targetGfx)
     
-    this.target.position.set(
-      this.app.screen.width * 0.8,
-      this.app.screen.height * 0.45
-    )
-    this.targetPosition = { x: this.target.x, y: this.target.y }
+    this.target.position.set(this.targetX, this.targetY)
+    this.stage.addChild(this.target)
   }
   
-  private updatePositions(): void {
-    this.bow.position.set(this.app.screen.width * 0.15, this.app.screen.height * 0.6)
-    this.bowPosition = { x: this.bow.x, y: this.bow.y }
-    
-    this.target.position.set(
-      this.app.screen.width * 0.8,
-      this.app.screen.height * 0.45
-    )
-    this.targetPosition = { x: this.target.x, y: this.target.y }
+  private getCanvasPos(e: MouseEvent): Point {
+    const rect = this.canvas.getBoundingClientRect()
+    return {
+      x: (e.clientX - rect.left) * (this.w / rect.width),
+      y: (e.clientY - rect.top) * (this.h / rect.height)
+    }
   }
   
-  private onPointerDown(e: MouseEvent): void {
-    if (!this.canShoot || this.gameStore.arrowsRemaining <= 0) return
+  private handleDown(e: MouseEvent): void {
+    if (!this.ready || !this.canShoot || this.gameStore.arrowsRemaining <= 0) return
     
     this.isDragging = true
     this.gameStore.setAiming(true)
     this.canShoot = false
     
-    const rect = this.app.view.getBoundingClientRect()
-    this.dragStart = {
-      x: e.clientX - rect.left,
-      y: e.clientY - rect.top
-    }
-    this.dragCurrent = { ...this.dragStart }
+    const pos = this.getCanvasPos(e)
+    this.dragStart = { x: pos.x, y: pos.y }
   }
   
-  private onPointerMove(e: MouseEvent): void {
-    if (!this.isDragging) return
+  private handleMove(e: MouseEvent): void {
+    if (!this.isDragging || !this.ready) return
     
-    const rect = this.app.view.getBoundingClientRect()
-    this.dragCurrent = {
-      x: e.clientX - rect.left,
-      y: e.clientY - rect.top
-    }
+    const pos = this.getCanvasPos(e)
     
-    const dx = this.dragStart.x - this.dragCurrent.x
-    const dy = this.dragStart.y - this.dragCurrent.y
+    const dx = this.dragStart.x - pos.x
+    const dy = this.dragStart.y - pos.y
     const distance = Math.sqrt(dx * dx + dy * dy)
     
-    const power = Math.min(100, (distance / 150) * 100)
+    const power = Math.min(100, (distance / 120) * 100)
     let angle = Math.atan2(dy, dx) * (180 / Math.PI)
-    
-    angle = Math.max(-80, Math.min(80, angle))
+    angle = Math.max(-85, Math.min(85, angle))
     
     this.gameStore.updateAiming(power, angle)
-    this.updateBowRotation(angle)
-    this.drawAimLine(power, angle)
+    
+    const radians = angle * (Math.PI / 180)
+    if (this.bow) {
+      this.bow.rotation = radians
+    }
+    
+    this.drawAimPreview(power, angle)
   }
   
-  private onPointerUp(_e: MouseEvent): void {
-    if (!this.isDragging) return
+  private handleUp(_e: MouseEvent): void {
+    if (!this.isDragging || !this.ready) return
     
     this.isDragging = false
     this.gameStore.setAiming(false)
@@ -228,22 +281,17 @@ export class GameEngine {
     const angle = this.gameStore.angle
     
     if (power > 5 && this.gameStore.arrowsRemaining > 0) {
-      this.shootArrow(power, angle)
+      this.fireArrow(power, angle)
     } else {
       this.canShoot = true
     }
   }
   
-  private updateBowRotation(angle: number): void {
-    const radians = angle * (Math.PI / 180)
-    this.bow.rotation = radians
-  }
-  
-  private drawAimLine(power: number, angle: number): void {
+  private drawAimPreview(power: number, angle: number): void {
     this.aimLine.clear()
     
-    const startX = this.bowPosition.x
-    const startY = this.bowPosition.y
+    const startX = this.bowX
+    const startY = this.bowY
     const speed = (power / 100) * MAX_POWER * ARROW_SPEED_MULTIPLIER
     const radians = angle * (Math.PI / 180)
     
@@ -252,44 +300,37 @@ export class GameEngine {
     let vx = speed * Math.cos(radians)
     let vy = -speed * Math.sin(radians)
     
-    this.aimLine.lineStyle(2, 0xFFFFFF, 0.5)
+    this.aimLine.lineStyle(3, 0xFFFFFF, 0.7)
     this.aimLine.moveTo(x, y)
     
-    for (let i = 0; i < 100; i++) {
+    for (let i = 0; i < 150; i++) {
       x += vx
       y += vy
       vy += GRAVITY
       
-      const windEffect = this.getWindEffect()
-      x += windEffect * 0.02
+      const wind = this.gameStore.wind
+      const windEffect = wind.strength * 0.4
+      x += (wind.direction === 'left' ? -windEffect : windEffect) * 0.02
       
       if (i % 3 === 0) {
         this.aimLine.lineTo(x, y)
       }
       
-      if (y > this.app.screen.height || x < 0 || x > this.app.screen.width) {
+      if (y > this.h + 50 || x < -50 || x > this.w + 50) {
         break
       }
     }
-    
-    this.aimLine.endFill()
   }
   
-  private getWindEffect(): number {
-    const wind = this.gameStore.wind
-    const baseEffect = wind.strength * 0.3
-    return wind.direction === 'left' ? -baseEffect : baseEffect
-  }
-  
-  private shootArrow(power: number, angle: number): void {
+  private fireArrow(power: number, angle: number): void {
     this.gameStore.useArrow()
     
     const speed = (power / 100) * MAX_POWER * ARROW_SPEED_MULTIPLIER
     const radians = angle * (Math.PI / 180)
     
     const arrow: Arrow = {
-      id: this.arrowIdCounter++,
-      position: { x: this.bowPosition.x, y: this.bowPosition.y },
+      id: this.arrowId++,
+      position: { x: this.bowX, y: this.bowY },
       velocity: {
         x: speed * Math.cos(radians),
         y: -speed * Math.sin(radians)
@@ -300,57 +341,49 @@ export class GameEngine {
     }
     
     this.activeArrows.push(arrow)
-    this.createArrowSprite(arrow)
-  }
-  
-  private createArrowSprite(arrow: Arrow): void {
-    const arrowGfx = new PIXI.Graphics()
     
+    const arrowGfx = new PIXI.Graphics()
     arrowGfx.beginFill(0x8B4513)
-    arrowGfx.drawRect(-30, -2, 55, 4)
+    arrowGfx.drawRect(-25, -2, 50, 4)
     arrowGfx.endFill()
     
     arrowGfx.beginFill(0x4A4A4A)
-    arrowGfx.moveTo(25, 0)
-    arrowGfx.lineTo(15, -8)
-    arrowGfx.lineTo(15, 8)
+    arrowGfx.moveTo(22, 0)
+    arrowGfx.lineTo(12, -6)
+    arrowGfx.lineTo(12, 6)
     arrowGfx.closePath()
     arrowGfx.endFill()
     
     arrowGfx.beginFill(0xE74C3C)
-    arrowGfx.drawPolygon([
-      -30, 0,
-      -20, -6,
-      -25, 0,
-      -20, 6
-    ])
+    arrowGfx.drawPolygon([-25, 0, -15, -5, -20, 0, -15, 5])
     arrowGfx.endFill()
     
-    const arrowSprite = new PIXI.Sprite(arrowGfx.generateTexture())
-    arrowSprite.anchor.set(0.5, 0.5)
-    arrowSprite.position.set(arrow.position.x, arrow.position.y)
-    arrowSprite.rotation = -arrow.angle * (Math.PI / 180)
-    arrowSprite.name = `arrow-${arrow.id}`
+    const texture = this.app.renderer.generateTexture(arrowGfx)
+    const sprite = new PIXI.Sprite(texture)
+    sprite.anchor.set(0.5, 0.5)
+    sprite.position.set(arrow.position.x, arrow.position.y)
+    sprite.rotation = -arrow.angle * (Math.PI / 180)
+    sprite.name = `arrow-${arrow.id}`
     
-    this.arrows.addChild(arrowSprite)
+    this.arrows.addChild(sprite)
   }
   
-  private checkCollision(arrow: Arrow): HitResult | null {
-    const dx = arrow.position.x - this.targetPosition.x
-    const dy = arrow.position.y - this.targetPosition.y
-    const distance = Math.sqrt(dx * dx + dy * dy)
+  private checkHit(arrow: Arrow): HitResult | null {
+    const dx = arrow.position.x - this.targetX
+    const dy = arrow.position.y - this.targetY
+    const dist = Math.sqrt(dx * dx + dy * dy)
     
-    if (distance > this.targetRadius + 10) {
-      if (arrow.position.y > this.app.screen.height || 
-          arrow.position.x < 0 || 
-          arrow.position.x > this.app.screen.width) {
+    if (dist > this.targetRadius + 20) {
+      if (arrow.position.y > this.h + 50 || 
+          arrow.position.x < -50 || 
+          arrow.position.x > this.w + 50) {
         return { hit: false, score: 0, ring: 0 }
       }
       return null
     }
     
     for (const ring of this.rings) {
-      if (distance <= ring.radius) {
+      if (dist <= ring.radius) {
         return { hit: true, score: ring.score, ring: ring.score }
       }
     }
@@ -363,35 +396,36 @@ export class GameEngine {
     
     arrow.velocity.y += GRAVITY
     
-    const windEffect = this.getWindEffect()
-    arrow.velocity.x += windEffect * 0.01
+    const wind = this.gameStore.wind
+    const windEffect = wind.strength * 0.4
+    arrow.velocity.x += (wind.direction === 'left' ? -windEffect : windEffect) * 0.015
     
     arrow.position.x += arrow.velocity.x
     arrow.position.y += arrow.velocity.y
     
     arrow.angle = Math.atan2(-arrow.velocity.y, arrow.velocity.x) * (180 / Math.PI)
     
-    const arrowSprite = this.arrows.getChildByName(`arrow-${arrow.id}`) as PIXI.Sprite
-    if (arrowSprite) {
-      arrowSprite.position.set(arrow.position.x, arrow.position.y)
-      arrowSprite.rotation = -arrow.angle * (Math.PI / 180)
+    const sprite = this.arrows.getChildByName(`arrow-${arrow.id}`) as PIXI.Sprite
+    if (sprite) {
+      sprite.position.set(arrow.position.x, arrow.position.y)
+      sprite.rotation = -arrow.angle * (Math.PI / 180)
     }
     
-    const hitResult = this.checkCollision(arrow)
-    if (hitResult !== null) {
+    const hit = this.checkHit(arrow)
+    if (hit !== null) {
       arrow.active = false
-      arrow.score = hitResult.score
+      arrow.score = hit.score
       
-      if (hitResult.hit) {
-        this.createHitEffect(arrow.position, hitResult.score)
+      if (hit.hit) {
+        this.showHitEffect(arrow.position, hit.score)
       }
       
-      this.gameStore.addScore(hitResult)
-      this.onScoreCallback(hitResult.score)
+      this.gameStore.addScore(hit)
+      this.onScore(hit.score)
       
       setTimeout(() => {
         this.canShoot = true
-        this.onArrowUsedCallback()
+        this.onWindChange()
       }, 500)
       
       return true
@@ -400,17 +434,23 @@ export class GameEngine {
     return false
   }
   
-  private createHitEffect(position: Point, score: number): void {
+  private showHitEffect(pos: Point, score: number): void {
     const effect = new PIXI.Graphics()
     
-    const color = this.getScoreColor(score)
+    let color = 0x7f8c8d
+    for (const ring of this.rings) {
+      if (score >= ring.score) {
+        color = ring.color
+        break
+      }
+    }
     
     effect.beginFill(color, 0.8)
     effect.drawCircle(0, 0, 15)
     effect.endFill()
     
-    effect.position.set(position.x, position.y)
-    this.container.addChild(effect)
+    effect.position.set(pos.x, pos.y)
+    this.stage.addChild(effect)
     
     let alpha = 1
     let scale = 1
@@ -424,30 +464,23 @@ export class GameEngine {
       if (alpha > 0) {
         requestAnimationFrame(animate)
       } else {
-        this.container.removeChild(effect)
+        this.stage.removeChild(effect)
       }
     }
     
     animate()
   }
   
-  private getScoreColor(score: number): number {
-    for (const ring of this.rings) {
-      if (score >= ring.score) {
-        return ring.color
-      }
-    }
-    return 0x7f8c8d
-  }
-  
-  private gameLoop = (): void => {
+  private gameLoop(): void {
+    if (!this.ready) return
+    
     for (let i = this.activeArrows.length - 1; i >= 0; i--) {
       const arrow = this.activeArrows[i]
       if (this.updateArrow(arrow)) {
         setTimeout(() => {
-          const arrowSprite = this.arrows.getChildByName(`arrow-${arrow.id}`)
-          if (arrowSprite) {
-            this.arrows.removeChild(arrowSprite)
+          const sprite = this.arrows.getChildByName(`arrow-${arrow.id}`)
+          if (sprite) {
+            this.arrows.removeChild(sprite)
           }
         }, 2000)
         
@@ -459,14 +492,10 @@ export class GameEngine {
   }
   
   public start(): void {
-    this.app.ticker.add(this.gameLoop)
-  }
-  
-  public onArrowUsed(): void {
   }
   
   public destroy(): void {
-    this.app.ticker.remove(this.gameLoop)
+    this.removeEvents()
     this.app.destroy(true)
   }
 }

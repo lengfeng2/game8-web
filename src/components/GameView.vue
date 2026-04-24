@@ -147,7 +147,7 @@ watch(() => gameStore.arrowsRemaining, (newVal, oldVal) => {
   align-items: center;
   justify-content: center;
   flex: 1;
-  pointer-events: auto;
+  pointer-events: none;
 }
 
 .aim-indicator {
